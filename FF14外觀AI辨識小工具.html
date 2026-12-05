@@ -2035,6 +2035,12 @@ async function callLocalOCR(file, options = {}) {
     }
     const reread=input=>recognize(input,{language});
     let refined=await refineOCRLines(file,result.items,slots,reread);
+    if(!options.scanScale && language==='default'){
+      try{
+        const enhanced=await enhanceTallAndWrappedOCR(file,result,refined,slots,db,recognize);
+        if(enhanced)refined=enhanced;
+      }catch(error){console.warn('長圖折行加強辨識未完成，保留原結果',error);}
+    }
     if(options.region)refined=refined.filter(l=>{const b=ocrBox(l),w=result.image?.width;return w&&b.x>=options.region.min*w&&b.x+b.w<=options.region.max*w;});
     refined=inferTruncatedLayouts(refined,result.image?.width||0,slots,options.region);
     const data=assembleOutfitLayouts(refined,slots,result.image?.width);
@@ -2158,6 +2164,180 @@ function assembleOCRItems(lines,slots) {
   });
   items.sort((a,b)=>Object.values(slotNames).indexOf(a.slot)-Object.values(slotNames).indexOf(b.slot));
   return {outfit_title:'免費 OCR 外觀辨識',note:'',items};
+}
+let wrappedJaIndexDb = null, wrappedJaIndexCache = null;
+function getWrappedJaIndex(db, slots) {
+  if (wrappedJaIndexDb === db && wrappedJaIndexCache) return wrappedJaIndexCache;
+  const normJa = s => String(s || '').normalize('NFKC')
+    .replace(/[・･\s]+/g, '')
+    .replace(/一/g, 'ー')
+    .replace(/ェ/g, 'エ').replace(/ィ/g, 'イ').replace(/ァ/g, 'ア').replace(/ォ/g, 'オ').replace(/ュ/g, 'ユ').replace(/ッ/g, 'ツ')
+    .toLowerCase();
+  const bySlot = {}, all = [];
+  for (const [id, rec] of Object.entries(db.records || {})) {
+    if (!slots[id] || !rec.names?.ja) continue;
+    const sl = explorationSlot(slots[id]);
+    if (!sl) continue;
+    const entry = { id, ja: rec.names.ja, norm: normJa(rec.names.ja), slot: sl };
+    all.push(entry);
+    (bySlot[sl] = bySlot[sl] || []).push(entry);
+  }
+  wrappedJaIndexDb = db;
+  wrappedJaIndexCache = { bySlot, all, normJa };
+  return wrappedJaIndexCache;
+}
+function enhanceWrappedOcrLines(lines, slots, db) {
+  const { bySlot, all, normJa } = getWrappedJaIndex(db, slots);
+  const slotHeaderMap = (t) => {
+    const u = String(t || '').trim().toUpperCase();
+    if (/^HEAD$/.test(u)) return '頭部';
+    if (/^BODY$/.test(u)) return '身體';
+    if (/^(ARM|HANDS?)$/.test(u)) return '手部';
+    if (/^LEGS?$/.test(u)) return '腿部';
+    if (/^(FOOT|FEET)$/.test(u)) return '腳部';
+    if (/^EAR$/.test(u)) return '耳飾';
+    if (/^NECK$/.test(u)) return '項鍊';
+    if (/^WRIST$/.test(u)) return '手環';
+    if (/^(RING|FINGER)$/.test(u)) return '戒指';
+    return '';
+  };
+  const isFirewall = (t) => {
+    const s = String(t || '').trim();
+    if (!s) return true;
+    if (slotHeaderMap(s)) return true;
+    if (/^(カ[ーラ]?[12]|カラー|カララント|Color|Dye|染色)/i.test(s)) return true;
+    if (/^(なし|無染色|未染色|Undyed|COORDINATE|Divers\s*Dolls|©?SQUARE)/i.test(s)) return true;
+    if (/シリーズ$/.test(s)) return true;
+    if (ocrDye({ text: s, score: 0.99 })) return true;
+    return false;
+  };
+  const editDist = (a, b) => {
+    const m = a.length, n = b.length;
+    if (Math.abs(m - n) > 6) return 99;
+    const dp = Array.from({ length: n + 1 }, (_, j) => j);
+    for (let i = 1; i <= m; i++) {
+      let prev = dp[0]; dp[0] = i;
+      for (let j = 1; j <= n; j++) {
+        const tmp = dp[j];
+        dp[j] = a[i - 1] === b[j - 1] ? prev : 1 + Math.min(prev, dp[j], dp[j - 1]);
+        prev = tmp;
+      }
+    }
+    return dp[n];
+  };
+  const bestMatch = (query, slotHint) => {
+    const q = normJa(query);
+    if (q.length < 4 || !/[\u3040-\u30ff\u4e00-\u9fff]/.test(q)) return null;
+    const pool = (slotHint && bySlot[slotHint]) ? bySlot[slotHint] : all;
+    const ex = pool.find(x => x.norm === q);
+    if (ex) return { entry: ex, dist: 0 };
+    if (!slotHint) return null;
+    let best = null, bestScore = 999;
+    const maxDist = Math.max(2, Math.floor(Math.max(q.length, 6) * 0.35));
+    for (const x of pool) {
+      const d = editDist(q, x.norm);
+      if (d <= maxDist) {
+        const ratio = d / Math.max(q.length, x.norm.length);
+        if (ratio < bestScore) { bestScore = ratio; best = { entry: x, dist: d, ratio }; }
+      }
+    }
+    return (best && bestScore <= 0.36) ? best : null;
+  };
+  const sorted = [...lines].sort((a, b) => ocrBox(a).y - ocrBox(b).y);
+  let slotHint = '';
+  const out = [], used = new Set();
+  for (let i = 0; i < sorted.length; i++) {
+    if (used.has(i)) continue;
+    const cur = sorted[i], txt = cur.text.trim();
+    const sh = slotHeaderMap(txt);
+    if (sh) { slotHint = sh; out.push(cur); continue; }
+    const dm = txt.match(/^カ[ーラ]?\s*([12])\s*[:：]\s*(.+)$/);
+    if (dm) {
+      const dVal = dm[2].trim();
+      if (dVal && dVal !== 'なし') {
+        const fix = dVal.replace(/プラック/g,'ブラック').replace(/プルー/g,'ブルー').replace(/パスル/g,'パステル').replace(/グイ/g,'グレイ').replace(/スート/g,'スレート').replace(/パーホイト/g,'パールホワイト');
+        out.push({ ...cur, text: `${dm[1]} ${fix}`, score: Math.max(cur.score, 0.85) });
+      }
+      continue;
+    }
+    if (isFirewall(txt)) { out.push(cur); continue; }
+    if (ocrGear(cur, slots)?.matchType === 'exact') { out.push(cur); slotHint = ''; continue; }
+
+    const curBox = ocrBox(cur);
+    let joinedTxt = txt, nextIdx = -1, nextLine = null;
+    for (let j = i + 1; j < sorted.length; j++) {
+      if (used.has(j)) continue;
+      const nxt = sorted[j], nxtTxt = nxt.text.trim(), nxtBox = ocrBox(nxt);
+      if (nxtBox.y - (curBox.y + curBox.h) > Math.max(curBox.h, 16) * 2.0) break;
+      if (Math.abs(nxtBox.x - curBox.x) > Math.max(curBox.w, 60) * 0.6) continue;
+      if (isFirewall(nxtTxt)) break;
+      joinedTxt = txt + nxtTxt;
+      nextIdx = j; nextLine = nxt;
+      break;
+    }
+    const mSingle = bestMatch(txt, slotHint);
+    const mJoined = nextIdx >= 0 ? bestMatch(joinedTxt, slotHint) : null;
+    if (mJoined && (!mSingle || mJoined.dist <= mSingle.dist || mJoined.entry.norm.length > mSingle.entry.norm.length)) {
+      used.add(nextIdx);
+      out.push({ ...cur, text: mJoined.entry.ja, score: Math.max(cur.score, nextLine.score, 0.85), poly: [...cur.poly, ...nextLine.poly] });
+      slotHint = '';
+    } else if (mSingle) {
+      out.push({ ...cur, text: mSingle.entry.ja, score: Math.max(cur.score, 0.85) });
+      slotHint = '';
+    } else {
+      out.push(cur);
+    }
+  }
+  return out;
+}
+async function enhanceTallAndWrappedOCR(file, baseResult, currentRefined, slots, db, recognize) {
+  const baseMatchedCount = new Set(currentRefined.map(l => ocrGear(l, slots)?.id).filter(Boolean)).size;
+  const bitmap = await createImageBitmap(file);
+  try {
+    const W = bitmap.width, H = bitmap.height;
+    const isTall = H > 1050 && H >= W * 1.35;
+    if (!isTall && baseMatchedCount >= 4) {
+      const quickWrapped = enhanceWrappedOcrLines(currentRefined, slots, db);
+      const quickCount = new Set(quickWrapped.map(l => ocrGear(l, slots)?.id).filter(Boolean)).size;
+      return quickCount > baseMatchedCount ? quickWrapped : null;
+    }
+    if (!isTall) return null;
+
+    // Detect if text lives primarily on left or right sidebar for crisp 2x tiling
+    const textBoxes = (baseResult.items || []).filter(l => /[\p{L}]/u.test(l.text)).map(ocrBox);
+    const leftCount = textBoxes.filter(b => b.x + b.w / 2 < W * 0.45).length;
+    const rightCount = textBoxes.filter(b => b.x + b.w / 2 > W * 0.55).length;
+    let cropX = 0, cropW = W, scale = 1, tileSrcH = 900, stepSrcH = 740;
+    if (textBoxes.length >= 4 && leftCount >= textBoxes.length * 0.6) {
+      cropX = 0; cropW = Math.round(W * 0.42); scale = 2; tileSrcH = 440; stepSrcH = 340;
+    } else if (textBoxes.length >= 4 && rightCount >= textBoxes.length * 0.6) {
+      cropX = Math.round(W * 0.58); cropW = W - cropX; scale = 2; tileSrcH = 440; stepSrcH = 340;
+    }
+
+    const tiled = [];
+    for (let y = 0; y < H; y += stepSrcH) {
+      const h = Math.min(tileSrcH, H - y);
+      if (h < 60 && y > 0) break;
+      const c = document.createElement('canvas');
+      c.width = Math.ceil(cropW * scale); c.height = Math.ceil(h * scale);
+      c.getContext('2d').drawImage(bitmap, cropX, y, cropW, h, 0, 0, c.width, c.height);
+      const r = await recognize(c);
+      for (const line of r.items) {
+        const mapped = { ...line, poly: line.poly.map(pt => [cropX + pt[0] / scale, y + pt[1] / scale]) };
+        const b = ocrBox(mapped);
+        if (!tiled.some(l => { const q = ocrBox(l); return Math.abs(q.y - b.y) < Math.min(q.h, b.h) * 0.6 && Math.abs(q.x - b.x) < 25; })) {
+          tiled.push(mapped);
+        }
+      }
+      if (y + tileSrcH >= H) break;
+    }
+
+    const enhanced = enhanceWrappedOcrLines(tiled, slots, db);
+    const enhancedCount = new Set(enhanced.map(l => ocrGear(l, slots)?.id).filter(Boolean)).size;
+    return enhancedCount > baseMatchedCount ? enhanced : null;
+  } finally {
+    bitmap.close();
+  }
 }
 // === [SECTION: JS_OCR_REFINEMENT] END ===
 
