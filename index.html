@@ -2172,6 +2172,7 @@ function getWrappedJaIndex(db, slots) {
   if (wrappedJaIndexDb === db && wrappedJaIndexCache) return wrappedJaIndexCache;
   const normJa = s => String(s || '').normalize('NFKC')
     .replace(/[・･\s]+/g, '')
+    .replace(/[\u3041-\u3096]/g, ch => String.fromCharCode(ch.charCodeAt(0) + 0x60))
     .replace(/一/g, 'ー')
     .replace(/ェ/g, 'エ').replace(/ィ/g, 'イ').replace(/ァ/g, 'ア').replace(/ォ/g, 'オ').replace(/ュ/g, 'ユ').replace(/ッ/g, 'ツ')
     .toLowerCase();
@@ -2298,12 +2299,11 @@ async function enhanceTallAndWrappedOCR(file, baseResult, currentRefined, slots,
   try {
     const W = bitmap.width, H = bitmap.height;
     const isTall = H > 1050 && H >= W * 1.35;
-    if (!isTall && baseMatchedCount >= 4) {
+    if (!isTall) {
       const quickWrapped = enhanceWrappedOcrLines(currentRefined, slots, db);
       const quickCount = new Set(quickWrapped.map(l => ocrGear(l, slots)?.id).filter(Boolean)).size;
       return quickCount > baseMatchedCount ? quickWrapped : null;
     }
-    if (!isTall) return null;
 
     // Detect if text lives primarily on left or right sidebar for crisp 2x tiling
     const textBoxes = (baseResult.items || []).filter(l => /[\p{L}]/u.test(l.text)).map(ocrBox);
@@ -3483,7 +3483,7 @@ function mergePostOutfits(results){
     candidate.data.note=[...new Set([candidate.data.note,result.data.note].filter(Boolean))].join(' ');
   }return merged;
 }
-function explorationCacheSignature(){return JSON.stringify(['v263-results-v1',explorationPrefs.retry,explorationPrefs.retryScale,getCustomDatabase()?.updatedAt,getCustomDatabase()?.version,getCustomDatabase()?.provenance?.map(p=>[p.repo,p.commit])]);}
+function explorationCacheSignature(){return JSON.stringify(['v263-results-v2',explorationPrefs.retry,explorationPrefs.retryScale,getCustomDatabase()?.updatedAt,getCustomDatabase()?.version,getCustomDatabase()?.provenance?.map(p=>[p.repo,p.commit])]);}
 async function savePostCache(post){
   const row={id:post.id,savedAt:Date.now(),signature:explorationCacheSignature(),photos:postPhotos.map(p=>({number:p.number,file:p.file})),results:postResults.filter(r=>parsePostUrl(r.data.source_url).id===post.id).map(r=>({data:resultData(r.data),photo:r.photo.number}))};
   // shortcut: keep only 20 cached posts; exports are the durable user-controlled copy.
@@ -3686,7 +3686,7 @@ renderPostChoices=function(){
  if(photos.length>1){const heading=document.createElement('div');heading.className='photo-choice-label';heading.textContent='同篇圖片 · 選擇預覽與匯出用圖';choices.append(heading);const gallery=document.createElement('div');gallery.className='photo-choice-gallery';
   for(const photo of photos){const button=document.createElement('button');button.type='button';button.title='使用此圖作為目前這套的預覽及匯出圖片';
    button.setAttribute('aria-pressed',String(current?.photo===photo));const image=document.createElement('img');image.src=photo.dataUrl;image.alt=`貼文圖片 ${photo.number}`;button.append(image);
-   button.onclick=()=>{if(current)current.photo=photo;setPostPreview(photo);renderPostChoices();};gallery.append(button);
+   button.onclick=()=>{const ownerIdx=postResults.findIndex(r=>r.scanPhoto===photo||(r.photo===photo&&r.data!==current?.data));if(ownerIdx>=0&&ownerIdx!==activeResultIndex){showPostResult(ownerIdx);return;}if(current)current.photo=photo;setPostPreview(photo);renderPostChoices();};gallery.append(button);
   }choices.append(gallery);
  }
 };
